@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">GL 自动发送</string>
+    <string name="accessibility_description">仅在 QQ 聊天界面查找输入框和“发送”按钮，以执行你主动启动的文字发送任务。</string>
+</resources>
