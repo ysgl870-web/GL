@@ -9,6 +9,7 @@ object GLPreferences {
     const val KEY_INTERVAL = "interval_seconds"
     const val KEY_COUNT = "send_count"
     const val KEY_LOOP = "loop_mode"
+    const val KEY_ACTIVE_FLOW_ID = "active_flow_id"
     const val KEY_STATUS = "task_status"
     const val KEY_RUNNING = "task_running"
     const val KEY_PAUSED = "task_paused"

@@ -5,6 +5,7 @@ import android.graphics.Rect
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.widget.Toast
@@ -22,6 +23,19 @@ class AutomationAccessibilityService : AccessibilityService() {
     private var targetCount = 1
     private var sentCount = 0
     private var conversationMarker: String? = null
+    private var activeFlow: GLWorkflow? = null
+    private var flowStepIndex = 0
+    private var flowStartedAt = 0L
+    private var flowSendCount = 0
+    private var flowPendingDelayMs = 0L
+    private var flowNextRunAtUptime = 0L
+    private var manualTaskActive = false
+    private var manualTaskStartedAt = 0L
+    private var manualTaskTitle = "QQ 自动发送"
+
+    private val flowTask = object : Runnable {
+        override fun run() = runFlowStep()
+    }
 
     private val sendTask = object : Runnable {
         override fun run() {
@@ -82,6 +96,7 @@ class AutomationAccessibilityService : AccessibilityService() {
             ACTION_SEND_ONCE -> beginTask(singleSend = true)
             ACTION_FILL_ONLY -> fillOnly()
             ACTION_START_PLAN -> beginTask(singleSend = false)
+            ACTION_START_FLOW -> beginFlow()
             ACTION_PAUSE_RESUME -> togglePause()
             ACTION_STOP -> stopTask("发送任务已停止")
         }
@@ -112,6 +127,8 @@ class AutomationAccessibilityService : AccessibilityService() {
         val configuredInterval = prefs.getInt(GLPreferences.KEY_INTERVAL, 5)
         val configuredCount = prefs.getInt(GLPreferences.KEY_COUNT, 5)
 
+        activeFlow = null
+        conversationMarker = null
         intervalMs = GLTaskPolicy.intervalSeconds(configuredInterval, loopMode) * 1_000L
         targetCount = GLTaskPolicy.targetCount(configuredCount, loopMode, singleSend)
         conversationMarker = if (targetCount > 1) root?.let(::getConversationMarker) else null
@@ -122,6 +139,9 @@ class AutomationAccessibilityService : AccessibilityService() {
         }
 
         sentCount = 0
+        manualTaskActive = true
+        manualTaskStartedAt = System.currentTimeMillis()
+        manualTaskTitle = if (singleSend) "QQ 单条发送" else "QQ 批量发送"
         paused = false
         taskRunning = true
         publishStatus(
@@ -143,25 +163,147 @@ class AutomationAccessibilityService : AccessibilityService() {
             return
         }
 
+        if (!paused && activeFlow != null && flowNextRunAtUptime > 0L) {
+            flowPendingDelayMs = (flowNextRunAtUptime - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+        }
         handler.removeCallbacks(sendTask)
+        handler.removeCallbacks(flowTask)
         paused = !paused
         if (paused) {
-            publishStatus("发送任务已暂停（已触发 ${sentCount}/${targetCount} 条）", running = true)
-            showToast("发送已暂停")
+            publishStatus("任务已暂停（已触发 ${sentCount}/${targetCount} 条）", running = true)
+            showToast("任务已暂停")
             return
         }
 
         val root = rootInActiveWindow
-        val sameConversation = targetCount <= 1 ||
-            (root?.let(::getConversationMarker) != null &&
-                root?.let(::getConversationMarker) == conversationMarker)
+        val currentMarker = root?.let(::getConversationMarker)
+        val sameConversation = if (activeFlow != null || targetCount > 1) {
+            !currentMarker.isNullOrBlank() && currentMarker == conversationMarker
+        } else {
+            true
+        }
 
         if (isQqWindow(root) && sameConversation) {
-            publishStatus("发送任务继续（${sentCount}/${targetCount}）", running = true)
-            showToast("继续发送")
-            handler.postDelayed(sendTask, intervalMs)
+            publishStatus("任务继续（${sentCount}/${targetCount}）", running = true)
+            showToast("继续执行")
+            if (activeFlow != null) {
+                scheduleFlowStep(flowPendingDelayMs)
+            } else {
+                handler.postDelayed(sendTask, intervalMs.coerceAtMost(3_000L))
+            }
         } else {
             stopTask("当前聊天无法确认，任务已停止")
+        }
+    }
+
+    private fun beginFlow() {
+        if (taskRunning) {
+            showToast("已有任务正在运行，请先停止")
+            return
+        }
+        val prefs = GLPreferences.get(this)
+        val workflowId = prefs.getString(GLPreferences.KEY_ACTIVE_FLOW_ID, "").orEmpty()
+        val workflow = GLAutomationStore.getWorkflow(this, workflowId)
+        if (workflow == null) {
+            showToast("请先选择一个已保存的自动化流程")
+            publishStatus("没有选中的自动化流程", running = false)
+            return
+        }
+        val validation = GLAutomationPolicy.validate(workflow)
+        if (validation != null) {
+            showToast(validation)
+            publishStatus(validation, running = false)
+            return
+        }
+
+        val root = rootInActiveWindow
+        if (!isQqWindow(root)) {
+            showToast("请先打开 QQ 并进入目标聊天")
+            publishStatus("等待进入 QQ 聊天", running = false)
+            return
+        }
+        val marker = root?.let(::getConversationMarker)
+        if (marker.isNullOrBlank()) {
+            showToast("无法确认当前聊天标题，流程未启动")
+            publishStatus("无法确认聊天对象，流程未启动", running = false)
+            return
+        }
+
+        activeFlow = workflow
+        flowStepIndex = 0
+        flowStartedAt = System.currentTimeMillis()
+        flowSendCount = 0
+        conversationMarker = marker
+        targetCount = workflow.steps.count { it.action == GLFlowAction.SEND_TEXT }
+        sentCount = 0
+        taskRunning = true
+        paused = false
+        intervalMs = GLAutomationPolicy.MIN_SEND_GAP_SECONDS * 1_000L
+        publishStatus("流程已启动：${workflow.name}（${workflow.steps.size} 步）", running = true)
+        showToast("流程已启动，请保持当前 QQ 聊天窗口")
+        handler.removeCallbacks(flowTask)
+        handler.post(flowTask)
+    }
+
+    private fun runFlowStep() {
+        val workflow = activeFlow ?: return
+        flowNextRunAtUptime = 0L
+        flowPendingDelayMs = 0L
+        if (!taskRunning || paused) return
+
+        val root = rootInActiveWindow
+        if (!isQqWindow(root)) {
+            stopTask("已离开 QQ，流程已停止")
+            return
+        }
+        val currentMarker = root?.let(::getConversationMarker)
+        if (currentMarker.isNullOrBlank() || currentMarker != conversationMarker) {
+            stopTask("聊天对象发生变化或无法确认，流程已停止")
+            return
+        }
+
+        if (flowStepIndex >= workflow.steps.size) {
+            stopTask("流程完成：${workflow.name}，已触发 ${flowSendCount} 条发送操作")
+            return
+        }
+
+        val step = workflow.steps[flowStepIndex]
+        val displayIndex = flowStepIndex + 1
+        when (step.action) {
+            GLFlowAction.WAIT -> {
+                flowStepIndex++
+                publishStatus("流程第 ${displayIndex}/${workflow.steps.size} 步：等待 ${step.waitSeconds} 秒", running = true)
+                scheduleFlowStep(step.waitSeconds * 1_000L)
+            }
+            GLFlowAction.FILL_TEXT, GLFlowAction.SEND_TEXT -> {
+                message = GLAutomationPolicy.expandDynamicText(step.text)
+                if (message.isBlank()) {
+                    stopTask("流程第 ${displayIndex} 步展开后没有可用文字")
+                    return
+                }
+                val failure = if (step.action == GLFlowAction.FILL_TEXT) {
+                    fillCurrentMessageOnly()
+                } else {
+                    sendCurrentMessage()
+                }
+                if (failure != null) {
+                    stopTask("流程第 ${displayIndex} 步失败：${failure}")
+                    return
+                }
+                if (step.action == GLFlowAction.SEND_TEXT) {
+                    flowSendCount++
+                    sentCount = flowSendCount
+                }
+                flowStepIndex++
+                val actionLabel = if (step.action == GLFlowAction.FILL_TEXT) "已填入文字" else "已触发发送"
+                publishStatus("流程第 ${displayIndex}/${workflow.steps.size} 步：${actionLabel}", running = true)
+                val delay = if (step.action == GLFlowAction.SEND_TEXT) {
+                    GLAutomationPolicy.MIN_SEND_GAP_SECONDS * 1_000L
+                } else {
+                    500L
+                }
+                scheduleFlowStep(delay)
+            }
         }
     }
 
@@ -458,11 +600,57 @@ class AutomationAccessibilityService : AccessibilityService() {
             bounds.right >= inputBounds.right - dp(240)
     }
 
+    private fun scheduleFlowStep(delayMs: Long) {
+        val delay = delayMs.coerceAtLeast(0L)
+        flowPendingDelayMs = delay
+        flowNextRunAtUptime = SystemClock.uptimeMillis() + delay
+        handler.removeCallbacks(flowTask)
+        handler.postDelayed(flowTask, delay)
+    }
+
     private fun stopTask(status: String?) {
         handler.removeCallbacks(sendTask)
+        handler.removeCallbacks(flowTask)
+        val finishedFlow = activeFlow
+        val finalStatus = status ?: "任务已停止"
+        if (finishedFlow != null) {
+            val success = finalStatus.startsWith("流程完成")
+            GLAutomationStore.appendRunRecord(
+                this,
+                GLRunRecord(
+                    workflowId = finishedFlow.id,
+                    title = finishedFlow.name,
+                    status = if (success) "完成" else "停止",
+                    detail = finalStatus,
+                    startedAt = flowStartedAt,
+                    finishedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        activeFlow = null
+        flowStepIndex = 0
+        flowStartedAt = 0L
+        flowSendCount = 0
+        flowPendingDelayMs = 0L
+        flowNextRunAtUptime = 0L
+        if (finishedFlow == null && manualTaskActive) {
+            val completed = finalStatus.startsWith("任务完成")
+            GLAutomationStore.appendRunRecord(
+                this,
+                GLRunRecord(
+                    title = manualTaskTitle,
+                    status = if (completed) "完成" else "停止",
+                    detail = finalStatus,
+                    startedAt = manualTaskStartedAt,
+                    finishedAt = System.currentTimeMillis()
+                )
+            )
+        }
+        manualTaskActive = false
+        manualTaskStartedAt = 0L
+        conversationMarker = null
         taskRunning = false
         paused = false
-        val finalStatus = status ?: "任务已停止"
         publishStatus(finalStatus, running = false)
         if (status != null) showToast(status)
     }
@@ -490,6 +678,7 @@ class AutomationAccessibilityService : AccessibilityService() {
         const val ACTION_SEND_ONCE = "cc.ysgl.gl.action.SEND_ONCE"
         const val ACTION_FILL_ONLY = "cc.ysgl.gl.action.FILL_ONLY"
         const val ACTION_START_PLAN = "cc.ysgl.gl.action.START_PLAN"
+        const val ACTION_START_FLOW = "cc.ysgl.gl.action.START_FLOW"
         const val ACTION_PAUSE_RESUME = "cc.ysgl.gl.action.PAUSE_RESUME"
         const val ACTION_STOP = "cc.ysgl.gl.action.STOP"
 

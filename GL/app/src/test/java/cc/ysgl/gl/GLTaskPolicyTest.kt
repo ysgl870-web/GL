@@ -5,6 +5,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Test
+import java.time.LocalDateTime
 
 class GLTaskPolicyTest {
     @Test
@@ -60,6 +61,47 @@ class GLTaskPolicyTest {
         assertEquals(100, preset?.sendCount)
         assertEquals(true, preset?.loopMode)
         assertEquals(456L, preset?.updatedAt)
+    }
+
+    @Test
+    fun workflowRequiresStepsAndNonEmptyMessage() {
+        val invalid = GLWorkflow("1", "例子", listOf(GLFlowStep(action = GLFlowAction.SEND_TEXT, text = "")))
+        assertEquals("第 1 步文字内容不能为空", GLAutomationPolicy.validate(invalid))
+    }
+
+    @Test
+    fun workflowRequiresSafeGapBetweenSendSteps() {
+        val unsafe = GLWorkflow(
+            "2", "连续发送",
+            listOf(
+                GLFlowStep(action = GLFlowAction.SEND_TEXT, text = "A"),
+                GLFlowStep(action = GLFlowAction.WAIT, waitSeconds = 2),
+                GLFlowStep(action = GLFlowAction.SEND_TEXT, text = "B")
+            )
+        )
+        val safe = unsafe.copy(steps = unsafe.steps.toMutableList().also {
+            it[1] = it[1].copy(waitSeconds = 3)
+        })
+        assertNotNull(GLAutomationPolicy.validate(unsafe))
+        assertNull(GLAutomationPolicy.validate(safe))
+    }
+
+    @Test
+    fun dynamicTextExpansionIsDeterministic() {
+        val dateTime = LocalDateTime.of(2026, 11, 29, 8, 5, 0)
+        assertEquals(
+            "2026-11-29 08:05 星期日",
+            GLAutomationPolicy.expandDynamicText("{date} {time} {weekday}", dateTime)
+        )
+    }
+
+    @Test
+    fun scheduleParserAcceptsOnlyFutureDatesWithinThirtyDays() {
+        val now = LocalDateTime.of(2026, 11, 29, 8, 0, 0)
+        assertNotNull(GLAutomationPolicy.parseSchedule("2026-11-29 08:05", now))
+        assertNull(GLAutomationPolicy.parseSchedule("2026-11-29 08:01", now))
+        assertNull(GLAutomationPolicy.parseSchedule("2027-01-01 08:00", now))
+        assertNull(GLAutomationPolicy.parseSchedule("invalid", now))
     }
 
     @Test

@@ -1,4 +1,4 @@
 <resources>
-    <string name="app_name">GL 自动发送</string>
-    <string name="accessibility_description">仅在 QQ 聊天界面查找输入框和“发送”按钮，以执行你主动启动的文字发送任务。</string>
+    <string name="app_name">GL 自动化助手</string>
+    <string name="accessibility_description">GL 仅在用户主动操作后，于 QQ 前台聊天窗口中填入文字并点击明确识别的发送控件。定时功能只发通知，不会后台自动发送。</string>
 </resources>
