@@ -34,7 +34,7 @@ class GLTaskPolicyTest {
 
         val template = GLDataStore.createTemplate(
             title = "  标题  ",
-            category = "自定义分类名称超过限制长度",
+            category = "分类".repeat(20),
             content = "字".repeat(1_200),
             now = 123L
         )
