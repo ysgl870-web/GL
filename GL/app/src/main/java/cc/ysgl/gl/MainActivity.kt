@@ -1,16 +1,18 @@
 package cc.ysgl.gl
 
+import android.content.BroadcastReceiver
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.TextUtils
 import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -37,6 +39,7 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -102,10 +105,38 @@ private fun GLScreen(permissionRevision: Int) {
     var loopMode by rememberSaveable {
         mutableStateOf(prefs.getBoolean(GLPreferences.KEY_LOOP, false))
     }
+    var taskStatus by remember {
+        mutableStateOf(
+            prefs.getString(GLPreferences.KEY_STATUS, "待命：进入 QQ 聊天后可使用")
+                ?: "待命：进入 QQ 聊天后可使用"
+        )
+    }
 
     val overlayGranted = remember(permissionRevision) { Settings.canDrawOverlays(context) }
     val accessibilityGranted = remember(permissionRevision) {
         isAccessibilityServiceEnabled(context, AutomationAccessibilityService::class.java)
+    }
+
+    DisposableEffect(context) {
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context?, intent: Intent?) {
+                taskStatus = prefs.getString(GLPreferences.KEY_STATUS, "待命")
+                    ?: "待命"
+            }
+        }
+        val filter = IntentFilter(GLPreferences.ACTION_STATUS_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            context.registerReceiver(receiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            context.registerReceiver(receiver, filter)
+        }
+        onDispose {
+            try {
+                context.unregisterReceiver(receiver)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     LaunchedEffect(message, interval, count, loopMode) {
@@ -133,6 +164,7 @@ private fun GLScreen(permissionRevision: Int) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text("GL", color = Color.White, fontSize = 34.sp, fontWeight = FontWeight.Black)
                 Text("QQ 聊天文字自动发送", color = Muted, fontSize = 14.sp)
+                Text("1.1.0 · 稳定性增强版", color = Color(0xFF79A7FF), fontSize = 12.sp)
             }
 
             Card(
@@ -145,11 +177,33 @@ private fun GLScreen(permissionRevision: Int) {
                     PermissionRow("悬浮窗权限", overlayGranted)
                     PermissionRow("无障碍服务", accessibilityGranted)
                     Text(
-                        "只会在 QQ（com.tencent.mobileqq）聊天界面执行；找不到聊天输入框或“发送”按钮时会停止。",
+                        "仅在 QQ（com.tencent.mobileqq）前台窗口工作。输入框和发送控件必须同时通过位置与标签校验；识别不确定时会保留文字并停止。",
                         color = Muted,
                         fontSize = 12.sp,
                         lineHeight = 18.sp
                     )
+                }
+            }
+
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Panel),
+                shape = RoundedCornerShape(20.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("任务状态", fontSize = 16.sp, fontWeight = FontWeight.Bold)
+                    Text(
+                        taskStatus,
+                        color = if (
+                            taskStatus.contains("停止") ||
+                            taskStatus.contains("无法") ||
+                            taskStatus.contains("未能") ||
+                            taskStatus.contains("失败")
+                        ) Color(0xFFFFB08A) else Color(0xFF8DDCC5),
+                        fontSize = 13.sp,
+                        lineHeight = 19.sp
+                    )
+                    Text("状态会同步显示在悬浮控制面板。", color = Muted, fontSize = 11.sp)
                 }
             }
 
@@ -171,14 +225,22 @@ private fun GLScreen(permissionRevision: Int) {
                             Text("${message.length}/1000", color = Muted)
                         }
                     )
-                    Text("发送间隔：${interval.toInt()} 秒", color = Color.White, fontWeight = FontWeight.Medium)
+                    Text(
+                        "发送间隔：${interval.toInt()} 秒",
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium
+                    )
                     Slider(
                         value = interval,
                         onValueChange = { interval = it },
                         valueRange = 1f..60f,
                         steps = 58
                     )
-                    Text("发送次数：${count.toInt()} 次", color = Color.White, fontWeight = FontWeight.Medium)
+                    Text(
+                        "发送次数：${count.toInt()} 次",
+                        color = Color.White,
+                        fontWeight = FontWeight.Medium
+                    )
                     Slider(
                         value = count,
                         onValueChange = { count = it },
@@ -192,12 +254,20 @@ private fun GLScreen(permissionRevision: Int) {
                     ) {
                         Column(Modifier.weight(1f)) {
                             Text("循环发送", color = Color.White, fontWeight = FontWeight.Medium)
-                            Text("开启后持续发送，单次任务最多发送 200 条", color = Muted, fontSize = 12.sp)
+                            Text(
+                                "开启后最多触发 200 条；每条间隔至少 3 秒",
+                                color = Muted,
+                                fontSize = 12.sp
+                            )
                         }
                         Switch(checked = loopMode, onCheckedChange = { loopMode = it })
                     }
                     if (loopMode && interval < 3f) {
-                        Text("循环模式为避免刷屏，实际间隔至少为 3 秒。", color = Color(0xFFFFC66D), fontSize = 12.sp)
+                        Text(
+                            "循环模式为避免误操作，实际间隔自动提高到至少 3 秒。",
+                            color = Color(0xFFFFC66D),
+                            fontSize = 12.sp
+                        )
                     }
                 }
             }
@@ -209,14 +279,21 @@ private fun GLScreen(permissionRevision: Int) {
                             openOverlaySettings(context)
                         } else {
                             context.startService(Intent(context, FloatingControlService::class.java))
-                            Toast.makeText(context, "悬浮控制已开启，进入 QQ 聊天后使用", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(
+                                context,
+                                "悬浮控制已开启；多条任务需要在面板二次确认",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                     },
                     modifier = Modifier.fillMaxWidth().height(52.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = Accent)
                 ) {
-                    Text(if (overlayGranted) "开启悬浮控制" else "授予悬浮窗并继续", fontWeight = FontWeight.Bold)
+                    Text(
+                        if (overlayGranted) "开启悬浮控制" else "授予悬浮窗并继续",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
 
                 OutlinedButton(
@@ -262,15 +339,19 @@ private fun GLScreen(permissionRevision: Int) {
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(Modifier.padding(15.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("使用说明", fontWeight = FontWeight.Bold, color = Color.White)
-                    Text("1. 分别授予悬浮窗权限和 GL 无障碍权限。", color = Muted, fontSize = 12.sp)
-                    Text("2. 输入文字并设置间隔、次数，开启悬浮控制。", color = Muted, fontSize = 12.sp)
-                    Text("3. 打开 QQ 并进入目标聊天，点击悬浮球中的“按设置开始”。", color = Muted, fontSize = 12.sp)
-                    Text("4. 可随时在悬浮面板暂停或停止；离开 QQ 或识别不到聊天发送控件时会自动停止。", color = Muted, fontSize = 12.sp)
+                    Text("GL 1.1 改进内容", fontWeight = FontWeight.Bold, color = Color.White)
+                    Text("• 发送前重新定位输入框，并检查文本写入结果。", color = Muted, fontSize = 12.sp)
+                    Text("• 仅点击与输入框同一行、且明确标记为发送的控件。", color = Muted, fontSize = 12.sp)
+                    Text("• 多条任务需要在悬浮面板 6 秒内二次确认。", color = Muted, fontSize = 12.sp)
+                    Text("• 悬浮窗记忆位置，并实时显示任务状态。", color = Muted, fontSize = 12.sp)
                 }
             }
 
-            Text("GL 1.0.0 · 自动化仅在用户主动启动后运行", color = Color(0xFF66748F), fontSize = 11.sp)
+            Text(
+                "GL 1.1.0 · 识别不确定时停止，不会猜测点击其他按钮",
+                color = Color(0xFF66748F),
+                fontSize = 11.sp
+            )
             Spacer(Modifier.height(8.dp))
         }
     }

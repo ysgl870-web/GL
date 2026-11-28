@@ -1,12 +1,18 @@
 package cc.ysgl.gl
 
 import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.MotionEvent
@@ -20,13 +26,29 @@ import kotlin.math.abs
 class FloatingControlService : Service() {
     private lateinit var windowManager: WindowManager
     private lateinit var windowParams: WindowManager.LayoutParams
+    private val mainHandler = Handler(Looper.getMainLooper())
     private var panel: LinearLayout? = null
+    private var statusView: TextView? = null
     private var expanded = false
+    private var receiverRegistered = false
+
     private var downRawX = 0f
     private var downRawY = 0f
     private var startX = 0
     private var startY = 0
     private var dragged = false
+
+    private var planConfirmArmed = false
+    private val clearPlanConfirmation = Runnable {
+        planConfirmArmed = false
+        renderPanel()
+    }
+
+    private val statusReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            updateStatusView()
+        }
+    }
 
     override fun onCreate() {
         super.onCreate()
@@ -35,6 +57,7 @@ class FloatingControlService : Service() {
             stopSelf()
             return
         }
+
         windowManager = getSystemService(WINDOW_SERVICE) as WindowManager
         val windowType = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
@@ -42,6 +65,8 @@ class FloatingControlService : Service() {
             @Suppress("DEPRECATION")
             WindowManager.LayoutParams.TYPE_PHONE
         }
+
+        val prefs = GLPreferences.get(this)
         windowParams = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -51,9 +76,11 @@ class FloatingControlService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = dp(16)
-            y = dp(170)
+            x = prefs.getInt(GLPreferences.KEY_FLOAT_X, dp(16)).coerceAtLeast(0)
+            y = prefs.getInt(GLPreferences.KEY_FLOAT_Y, dp(170)).coerceAtLeast(0)
         }
+
+        registerStatusReceiver()
         createPanel()
     }
 
@@ -62,18 +89,32 @@ class FloatingControlService : Service() {
         return START_STICKY
     }
 
+    private fun registerStatusReceiver() {
+        if (receiverRegistered) return
+        val filter = IntentFilter(GLPreferences.ACTION_STATUS_CHANGED)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            registerReceiver(statusReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+        } else {
+            @Suppress("DEPRECATION")
+            registerReceiver(statusReceiver, filter)
+        }
+        receiverRegistered = true
+    }
+
     private fun createPanel() {
         if (panel != null) return
         val container = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(10), dp(10), dp(10), dp(10))
-            background = rounded(Color.argb(244, 18, 27, 48), 18f)
+            background = rounded(Color.argb(246, 18, 27, 48), 18f)
             elevation = dp(10).toFloat()
         }
         panel = container
         renderPanel()
+
         try {
             windowManager.addView(container, windowParams)
+            container.post { clampAndApplyPosition() }
         } catch (_: Exception) {
             panel = null
             stopSelf()
@@ -93,25 +134,66 @@ class FloatingControlService : Service() {
             gravity = Gravity.CENTER
             setOnTouchListener(headerTouchListener())
         }
-        container.addView(header, LinearLayout.LayoutParams(dp(196), dp(42)))
+        container.addView(header, LinearLayout.LayoutParams(dp(204), dp(44)))
+
+        statusView = TextView(this).apply {
+            textSize = 11f
+            setTextColor(Color.rgb(170, 190, 220))
+            setPadding(dp(5), dp(7), dp(5), dp(5))
+            maxLines = 2
+            text = currentStatus()
+        }
+        container.addView(statusView, LinearLayout.LayoutParams(dp(204), dp(42)))
 
         if (expanded) {
             addPanelButton(container, "发送一次") {
+                disarmPlanConfirmation()
                 AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_SEND_ONCE)
             }
-            addPanelButton(container, "按当前参数开始") {
-                AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_START_PLAN)
+            addPanelButton(
+                container,
+                if (planConfirmArmed) "再次点击确认开始" else "按当前参数开始"
+            ) {
+                requestPlanStart()
             }
             addPanelButton(container, "暂停 / 继续") {
+                disarmPlanConfirmation()
                 AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_PAUSE_RESUME)
             }
             addPanelButton(container, "停止发送") {
+                disarmPlanConfirmation()
                 AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_STOP)
             }
             addPanelButton(container, "打开 GL 设置") {
+                disarmPlanConfirmation()
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             }
         }
+
+        container.post { clampAndApplyPosition() }
+    }
+
+    private fun requestPlanStart() {
+        if (planConfirmArmed && SystemClock.elapsedRealtime() <= planConfirmDeadline) {
+            disarmPlanConfirmation()
+            AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_START_PLAN)
+            return
+        }
+
+        planConfirmArmed = true
+        planConfirmDeadline = SystemClock.elapsedRealtime() + CONFIRM_WINDOW_MS
+        mainHandler.removeCallbacks(clearPlanConfirmation)
+        mainHandler.postDelayed(clearPlanConfirmation, CONFIRM_WINDOW_MS)
+        renderPanel()
+        statusView?.text = "请在 6 秒内再次点击确认"
+        Toast.makeText(this, "再次点击确认后才会开始多条发送任务", Toast.LENGTH_SHORT).show()
+    }
+
+    private var planConfirmDeadline = 0L
+
+    private fun disarmPlanConfirmation() {
+        planConfirmArmed = false
+        mainHandler.removeCallbacks(clearPlanConfirmation)
     }
 
     private fun addPanelButton(container: LinearLayout, label: String, action: () -> Unit) {
@@ -121,12 +203,16 @@ class FloatingControlService : Service() {
             textSize = 13f
             gravity = Gravity.CENTER
             setPadding(dp(10), dp(9), dp(10), dp(9))
-            background = rounded(Color.rgb(37, 49, 75), 12f)
+            background = rounded(
+                if (label == "再次点击确认开始") Color.rgb(137, 91, 34)
+                else Color.rgb(37, 49, 75),
+                12f
+            )
             isClickable = true
             isFocusable = false
             setOnClickListener { action() }
         }
-        val params = LinearLayout.LayoutParams(dp(196), dp(40)).apply {
+        val params = LinearLayout.LayoutParams(dp(204), dp(40)).apply {
             topMargin = dp(7)
         }
         container.addView(button, params)
@@ -142,30 +228,73 @@ class FloatingControlService : Service() {
                 dragged = false
                 true
             }
+
             MotionEvent.ACTION_MOVE -> {
                 val dx = (event.rawX - downRawX).toInt()
                 val dy = (event.rawY - downRawY).toInt()
                 if (abs(dx) > dp(5) || abs(dy) > dp(5)) dragged = true
                 if (dragged) {
-                    windowParams.x = (startX + dx).coerceAtLeast(0)
-                    windowParams.y = (startY + dy).coerceAtLeast(0)
-                    panel?.let { view ->
-                        try {
-                            windowManager.updateViewLayout(view, windowParams)
-                        } catch (_: Exception) {
-                        }
-                    }
+                    windowParams.x = startX + dx
+                    windowParams.y = startY + dy
+                    clampAndApplyPosition()
                 }
                 true
             }
+
             MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                 if (!dragged && event.actionMasked == MotionEvent.ACTION_UP) {
                     expanded = !expanded
+                    disarmPlanConfirmation()
                     renderPanel()
+                } else if (dragged) {
+                    savePosition()
                 }
                 true
             }
+
             else -> true
+        }
+    }
+
+    private fun clampAndApplyPosition() {
+        val view = panel ?: return
+        val metrics = resources.displayMetrics
+        val maxX = (metrics.widthPixels - maxOf(view.width, dp(64))).coerceAtLeast(0)
+        val maxY = (metrics.heightPixels - maxOf(view.height, dp(64))).coerceAtLeast(0)
+        windowParams.x = windowParams.x.coerceIn(0, maxX)
+        windowParams.y = windowParams.y.coerceIn(0, maxY)
+        try {
+            windowManager.updateViewLayout(view, windowParams)
+        } catch (_: Exception) {
+            // The view may not have been attached yet; the next layout pass will retry.
+        }
+    }
+
+    private fun savePosition() {
+        GLPreferences.get(this).edit()
+            .putInt(GLPreferences.KEY_FLOAT_X, windowParams.x)
+            .putInt(GLPreferences.KEY_FLOAT_Y, windowParams.y)
+            .apply()
+    }
+
+    private fun currentStatus(): String {
+        return GLPreferences.get(this)
+            .getString(GLPreferences.KEY_STATUS, "待命：进入 QQ 聊天后可使用")
+            .orEmpty()
+    }
+
+    private fun updateStatusView() {
+        val status = currentStatus()
+        statusView?.apply {
+            text = status
+            val isError = status.contains("停止") ||
+                status.contains("无法") ||
+                status.contains("未能") ||
+                status.contains("失败")
+            setTextColor(
+                if (isError) Color.rgb(255, 170, 130)
+                else Color.rgb(170, 210, 220)
+            )
         }
     }
 
@@ -175,9 +304,18 @@ class FloatingControlService : Service() {
             cornerRadius = dp(radius.toInt()).toFloat()
         }
 
-    private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+    private fun dp(value: Int): Int =
+        (value * resources.displayMetrics.density).toInt()
 
     override fun onDestroy() {
+        disarmPlanConfirmation()
+        if (receiverRegistered) {
+            try {
+                unregisterReceiver(statusReceiver)
+            } catch (_: Exception) {
+            }
+            receiverRegistered = false
+        }
         panel?.let {
             try {
                 windowManager.removeView(it)
@@ -185,8 +323,14 @@ class FloatingControlService : Service() {
             }
         }
         panel = null
+        statusView = null
+        if (::windowParams.isInitialized) savePosition()
         super.onDestroy()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CONFIRM_WINDOW_MS = 6_000L
+    }
 }
