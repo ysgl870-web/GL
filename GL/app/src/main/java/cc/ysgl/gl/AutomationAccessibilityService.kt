@@ -80,6 +80,7 @@ class AutomationAccessibilityService : AccessibilityService() {
     fun handleAction(action: String) {
         when (action) {
             ACTION_SEND_ONCE -> beginTask(singleSend = true)
+            ACTION_FILL_ONLY -> fillOnly()
             ACTION_START_PLAN -> beginTask(singleSend = false)
             ACTION_PAUSE_RESUME -> togglePause()
             ACTION_STOP -> stopTask("发送任务已停止")
@@ -229,6 +230,54 @@ class AutomationAccessibilityService : AccessibilityService() {
      * Returns null after an accessibility click has been triggered, otherwise a user-facing
      * reason why the action was rejected. This deliberately avoids clicking a guessed icon.
      */
+    private fun fillOnly() {
+        message = GLPreferences.get(this)
+            .getString(GLPreferences.KEY_MESSAGE, "")
+            ?.take(GLDataStore.MAX_TEMPLATE_CONTENT)
+            .orEmpty()
+        if (message.isBlank()) {
+            showToast("请先在 GL 中选择或填写文字")
+            publishStatus("没有可填入的文字", running = false)
+            return
+        }
+        val failure = fillCurrentMessageOnly()
+        if (failure != null) {
+            showToast(failure)
+            publishStatus(failure, running = false)
+        } else {
+            val status = "文字已填入 QQ 输入框，请检查后手动发送"
+            publishStatus(status, running = false)
+            showToast(status)
+        }
+    }
+
+    private fun fillCurrentMessageOnly(): String? {
+        val root = rootInActiveWindow
+        if (!isQqWindow(root)) return "当前窗口不是 QQ，无法填入文字"
+
+        val composer = findComposer(root!!) ?: return "未识别到 QQ 聊天输入框"
+        val setText = composer.node.performAction(
+            AccessibilityNodeInfo.ACTION_SET_TEXT,
+            Bundle().apply {
+                putCharSequence(
+                    AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE,
+                    message
+                )
+            }
+        )
+        if (!setText) return "QQ 输入框不接受文本设置"
+
+        val updatedRoot = rootInActiveWindow
+        if (!isQqWindow(updatedRoot)) return "设置文字后 QQ 窗口发生变化"
+        val refreshedComposer = findComposer(updatedRoot!!)
+            ?: return "设置文字后无法重新识别输入框"
+        val visibleText = refreshedComposer.node.text?.toString()
+        if (visibleText != null && visibleText != message) {
+            return "输入框内容校验不一致，请手动检查"
+        }
+        return null
+    }
+
     private fun sendCurrentMessage(): String? {
         val root = rootInActiveWindow
         if (!isQqWindow(root)) return "当前窗口不是 QQ，已停止"
@@ -439,6 +488,7 @@ class AutomationAccessibilityService : AccessibilityService() {
     companion object {
         const val QQ_PACKAGE = "com.tencent.mobileqq"
         const val ACTION_SEND_ONCE = "cc.ysgl.gl.action.SEND_ONCE"
+        const val ACTION_FILL_ONLY = "cc.ysgl.gl.action.FILL_ONLY"
         const val ACTION_START_PLAN = "cc.ysgl.gl.action.START_PLAN"
         const val ACTION_PAUSE_RESUME = "cc.ysgl.gl.action.PAUSE_RESUME"
         const val ACTION_STOP = "cc.ysgl.gl.action.STOP"

@@ -164,6 +164,7 @@ class FloatingControlService : Service() {
                 disarmPlanConfirmation()
                 AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_STOP)
             }
+            addQuickTemplates(container)
             addPanelButton(container, "打开 GL 设置") {
                 disarmPlanConfirmation()
                 startActivity(Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -194,6 +195,75 @@ class FloatingControlService : Service() {
     private fun disarmPlanConfirmation() {
         planConfirmArmed = false
         mainHandler.removeCallbacks(clearPlanConfirmation)
+    }
+
+    private fun addQuickTemplates(container: LinearLayout) {
+        val favorites = GLDataStore.getTemplates(this)
+            .filter { it.favorite }
+            .take(MAX_QUICK_TEMPLATES)
+        val heading = TextView(this).apply {
+            text = if (favorites.isEmpty()) "常用模板：请先在 GL 中收藏文字" else "常用模板 · 点按填入或发送"
+            setTextColor(Color.rgb(164, 190, 232))
+            textSize = 11f
+            setPadding(dp(3), dp(10), dp(3), dp(4))
+        }
+        container.addView(heading, LinearLayout.LayoutParams(dp(204), dp(32)))
+
+        favorites.forEach { template ->
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(2), dp(4), dp(2))
+            }
+            val title = TextView(this).apply {
+                text = template.title.take(9)
+                setTextColor(Color.WHITE)
+                textSize = 12f
+                maxLines = 1
+                contentDescription = template.title
+            }
+            row.addView(
+                title,
+                LinearLayout.LayoutParams(0, dp(36), 1f)
+            )
+            val fill = TextView(this).apply {
+                text = "填入"
+                setTextColor(Color.rgb(160, 190, 255))
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(7), dp(5), dp(7), dp(5))
+                isClickable = true
+                setOnClickListener { useQuickTemplate(template, sendNow = false) }
+            }
+            row.addView(fill, LinearLayout.LayoutParams(dp(44), dp(36)))
+            val send = TextView(this).apply {
+                text = "发送"
+                setTextColor(Color.rgb(143, 224, 193))
+                textSize = 12f
+                gravity = Gravity.CENTER
+                setPadding(dp(7), dp(5), dp(7), dp(5))
+                isClickable = true
+                setOnClickListener { useQuickTemplate(template, sendNow = true) }
+            }
+            row.addView(send, LinearLayout.LayoutParams(dp(44), dp(36)))
+            container.addView(row, LinearLayout.LayoutParams(dp(204), dp(40)))
+        }
+    }
+
+    private fun useQuickTemplate(template: GLTemplate, sendNow: Boolean) {
+        disarmPlanConfirmation()
+        val saved = GLPreferences.get(this).edit()
+            .putString(GLPreferences.KEY_MESSAGE, template.content)
+            .commit()
+        if (!saved) {
+            Toast.makeText(this, "模板读取失败，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+        AutomationAccessibilityService.dispatch(
+            this,
+            if (sendNow) AutomationAccessibilityService.ACTION_SEND_ONCE
+            else AutomationAccessibilityService.ACTION_FILL_ONLY
+        )
     }
 
     private fun addPanelButton(container: LinearLayout, label: String, action: () -> Unit) {
@@ -332,5 +402,6 @@ class FloatingControlService : Service() {
 
     companion object {
         private const val CONFIRM_WINDOW_MS = 6_000L
+        private const val MAX_QUICK_TEMPLATES = 5
     }
 }
