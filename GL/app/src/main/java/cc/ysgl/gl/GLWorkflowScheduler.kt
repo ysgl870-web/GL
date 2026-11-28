@@ -83,7 +83,7 @@ object GLWorkflowScheduler {
                     .addTag(TAG)
                     .build()
                 if (!GLAutomationStore.saveSchedule(context, reminder)) {
-                    return kotlin.Result.failure(IllegalStateException("保存提醒失败"))
+                    return GLScheduleResult(error = "保存提醒失败")
                 }
                 WorkManager.getInstance(context).enqueueUniqueWork(
                     workName(reminder.id),

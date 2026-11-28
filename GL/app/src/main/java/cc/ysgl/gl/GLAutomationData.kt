@@ -180,7 +180,7 @@ object GLAutomationStore {
         if (GLAutomationPolicy.validate(workflow) != null) return false
         val items = getWorkflows(context).toMutableList()
         val index = items.indexOfFirst { it.id == workflow.id }
-        if (index < 0 && items.size >= MAX_WORKFLOWS) return false
+        if (index < 0 && items.size >= GLAutomationPolicy.MAX_WORKFLOWS) return false
         val safe = workflow.copy(
             name = workflow.name.trim().take(32),
             steps = workflow.steps.take(GLAutomationPolicy.MAX_FLOW_STEPS).map { step ->
@@ -207,7 +207,7 @@ object GLAutomationStore {
 
     private fun persistWorkflows(context: Context, items: List<GLWorkflow>): Boolean {
         val array = JSONArray()
-        items.take(MAX_WORKFLOWS).forEach { workflow ->
+        items.take(GLAutomationPolicy.MAX_WORKFLOWS).forEach { workflow ->
             val steps = JSONArray()
             workflow.steps.take(GLAutomationPolicy.MAX_FLOW_STEPS).forEach { step ->
                 steps.put(

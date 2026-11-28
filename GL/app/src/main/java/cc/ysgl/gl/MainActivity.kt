@@ -43,6 +43,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -159,12 +160,29 @@ private fun GLMainApp(
     var message by rememberSaveable {
         mutableStateOf(prefs.getString(GLPreferences.KEY_MESSAGE, "") ?: "")
     }
+    var interval by rememberSaveable {
+        mutableStateOf(prefs.getInt(GLPreferences.KEY_INTERVAL, 5).coerceIn(1, 60).toFloat())
+    }
+    var count by rememberSaveable {
+        mutableStateOf(prefs.getInt(GLPreferences.KEY_COUNT, 5).coerceIn(1, 100).toFloat())
+    }
+    var loopMode by rememberSaveable {
+        mutableStateOf(prefs.getBoolean(GLPreferences.KEY_LOOP, false))
+    }
 
     LaunchedEffect(message) {
         prefs.edit().putString(GLPreferences.KEY_MESSAGE, message).apply()
     }
+    LaunchedEffect(interval, count, loopMode) {
+        prefs.edit()
+            .putInt(GLPreferences.KEY_INTERVAL, interval.toInt())
+            .putInt(GLPreferences.KEY_COUNT, count.toInt())
+            .putBoolean(GLPreferences.KEY_LOOP, loopMode)
+            .apply()
+    }
 
     val templates = remember(dataRevision) { GLDataStore.getTemplates(context) }
+    val presets = remember(dataRevision) { GLDataStore.getPresets(context) }
     val workflows = remember(dataRevision) { GLAutomationStore.getWorkflows(context) }
     val schedules = remember(dataRevision) { GLAutomationStore.getSchedules(context) }
     val history = remember(dataRevision) { GLAutomationStore.getRunHistory(context) }
@@ -263,6 +281,37 @@ private fun GLMainApp(
                     taskStatus = taskStatus,
                     message = message,
                     onMessageChange = { message = it },
+                    interval = interval,
+                    onIntervalChange = { interval = it },
+                    count = count,
+                    onCountChange = { count = it },
+                    loopMode = loopMode,
+                    onLoopModeChange = { loopMode = it },
+                    presets = presets,
+                    onApplyPreset = {
+                        interval = it.intervalSeconds.toFloat()
+                        count = it.sendCount.toFloat()
+                        loopMode = it.loopMode
+                        prefs.edit()
+                            .putInt(GLPreferences.KEY_INTERVAL, it.intervalSeconds)
+                            .putInt(GLPreferences.KEY_COUNT, it.sendCount)
+                            .putBoolean(GLPreferences.KEY_LOOP, it.loopMode)
+                            .commit()
+                    },
+                    onDeletePreset = {
+                        if (GLDataStore.deletePreset(context, it)) refreshData()
+                    },
+                    onSavePreset = { name ->
+                        val preset = GLDataStore.createPreset(
+                            name,
+                            interval.toInt(),
+                            count.toInt(),
+                            loopMode
+                        )
+                        val saved = preset != null && GLDataStore.savePreset(context, preset)
+                        if (saved) refreshData()
+                        saved
+                    },
                     templatesCount = templates.size,
                     workflows = workflows,
                     history = history,
@@ -300,7 +349,6 @@ private fun GLMainApp(
                     overlayGranted = overlayGranted,
                     accessibilityGranted = accessibilityGranted,
                     notificationsGranted = notificationsGranted,
-                    onChanged = { permissionRevision++ },
                     onRequestNotifications = ::requestNotifications
                 )
             }
@@ -406,6 +454,16 @@ private fun HomeScreen(
     taskStatus: String,
     message: String,
     onMessageChange: (String) -> Unit,
+    interval: Float,
+    onIntervalChange: (Float) -> Unit,
+    count: Float,
+    onCountChange: (Float) -> Unit,
+    loopMode: Boolean,
+    onLoopModeChange: (Boolean) -> Unit,
+    presets: List<GLTaskPreset>,
+    onApplyPreset: (GLTaskPreset) -> Unit,
+    onDeletePreset: (String) -> Unit,
+    onSavePreset: (String) -> Boolean,
     templatesCount: Int,
     workflows: List<GLWorkflow>,
     history: List<GLRunRecord>,
@@ -417,6 +475,7 @@ private fun HomeScreen(
     onOpenSettings: () -> Unit
 ) {
     val context = LocalContext.current
+    var showPresetDialog by remember { mutableStateOf(false) }
     PageColumn {
         GLCard {
             Text("把重复操作，变成简单流程。", color = Color.White, fontSize = 20.sp, fontWeight = FontWeight.Bold)
@@ -458,6 +517,54 @@ private fun HomeScreen(
             }
         }
 
+        GLCard {
+            SectionTitle("发送参数", "单条、批量和循环发送共用这组设置") {
+                TextButton(onClick = { showPresetDialog = true }) { Text("保存预设") }
+            }
+            Text("发送间隔：${interval.toInt()} 秒", color = Color.White, fontSize = 12.sp)
+            Slider(
+                value = interval,
+                onValueChange = onIntervalChange,
+                valueRange = 1f..60f,
+                steps = 58
+            )
+            Text("发送次数：${count.toInt()} 次", color = Color.White, fontSize = 12.sp)
+            Slider(
+                value = count,
+                onValueChange = onCountChange,
+                valueRange = 1f..100f,
+                steps = 98
+            )
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("循环发送", color = Color.White, fontWeight = FontWeight.SemiBold)
+                    Text("单次最多触发 200 条，循环间隔至少 3 秒", color = Muted, fontSize = 10.sp)
+                }
+                Switch(checked = loopMode, onCheckedChange = onLoopModeChange)
+            }
+            if (loopMode && interval < 3f) {
+                Text("循环模式实际间隔会自动提高到至少 3 秒。", color = Warning, fontSize = 10.sp)
+            }
+            if (presets.isEmpty()) {
+                EmptyHint("还没有参数预设。保存后可一键载入。")
+            } else {
+                presets.forEach { preset ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(preset.name, color = Color.White, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                "${preset.intervalSeconds} 秒 · ${preset.sendCount} 次 · ${if (preset.loopMode) "循环" else "固定次数"}",
+                                color = Muted,
+                                fontSize = 10.sp
+                            )
+                        }
+                        TextButton(onClick = { onApplyPreset(preset) }) { Text("载入") }
+                        TextButton(onClick = { onDeletePreset(preset.id) }) { Text("删除", color = Danger) }
+                    }
+                }
+            }
+        }
+
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             MetricCard("文字模板", templatesCount.toString(), Modifier.weight(1f))
             MetricCard("自动化流程", workflows.size.toString(), Modifier.weight(1f))
@@ -496,6 +603,48 @@ private fun HomeScreen(
             }
         }
     }
+
+    if (showPresetDialog) {
+        PresetNameDialog(
+            onDismiss = { showPresetDialog = false },
+            onSave = { name ->
+                val saved = onSavePreset(name)
+                if (saved) {
+                    showPresetDialog = false
+                    Toast.makeText(context, "发送参数预设已保存", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(context, "保存失败：名称为空或预设数量已达上限", Toast.LENGTH_SHORT).show()
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun PresetNameDialog(
+    onDismiss: () -> Unit,
+    onSave: (String) -> Unit
+) {
+    var name by remember { mutableStateOf("") }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("保存发送参数") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it.take(GLDataStore.MAX_PRESET_NAME) },
+                    label = { Text("预设名称") },
+                    singleLine = true
+                )
+                Text("将保存当前间隔、次数和循环模式。", color = Muted, fontSize = 11.sp)
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSave(name) }, enabled = name.isNotBlank()) { Text("保存") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
+    )
 }
 
 @Composable
@@ -778,6 +927,9 @@ private fun FlowsScreen(
                     onEdit = { editing = workflow; showEditor = true },
                     onDelete = {
                         if (GLAutomationStore.deleteWorkflow(context, workflow.id)) {
+                            GLAutomationStore.getSchedules(context)
+                                .filter { it.workflowId == workflow.id }
+                                .forEach { GLWorkflowScheduler.cancel(context, it) }
                             if (GLPreferences.get(context).getString(GLPreferences.KEY_ACTIVE_FLOW_ID, "") == workflow.id) {
                                 GLPreferences.get(context).edit().remove(GLPreferences.KEY_ACTIVE_FLOW_ID).apply()
                             }
@@ -958,7 +1110,7 @@ private fun WorkflowEditorDialog(
                 ) { Text("＋ 添加步骤") }
 
                 Text(
-                    "动态变量：{date} 日期 · {time} 时间 · {weekday} 星期 · {datetime} 日期时间 · {year} 年 · {month} 月 · {day} 日",
+                    "动态变量：{date} 日期 · {time} 时间 · {weekday} 星期 · {datetime} 日期时间 · {year} 年 · {month} 月 · {day} 日 · {hour} 时 · {minute} 分",
                     color = AccentSoft,
                     fontSize = 10.sp,
                     lineHeight = 15.sp
@@ -1204,7 +1356,6 @@ private fun SettingsScreen(
     overlayGranted: Boolean,
     accessibilityGranted: Boolean,
     notificationsGranted: Boolean,
-    onChanged: () -> Unit,
     onRequestNotifications: () -> Unit
 ) {
     val context = LocalContext.current
@@ -1223,6 +1374,40 @@ private fun SettingsScreen(
                 context.startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
             }
             PermissionSettingRow("通知权限", "显示定时流程提醒", notificationsGranted, onRequestNotifications)
+        }
+        GLCard {
+            Text("悬浮控制", color = Color.White, fontWeight = FontWeight.Bold)
+            Text("开启后可在 QQ 中使用快捷发送、常用模板和暂停/停止控制。", color = Muted, fontSize = 11.sp)
+            Button(
+                onClick = {
+                    if (Settings.canDrawOverlays(context)) {
+                        context.startService(Intent(context, FloatingControlService::class.java))
+                        Toast.makeText(context, "悬浮控制已开启", Toast.LENGTH_SHORT).show()
+                    } else {
+                        openOverlaySettings(context)
+                    }
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = Accent)
+            ) { Text("开启悬浮控制") }
+            OutlinedButton(
+                onClick = {
+                    context.stopService(Intent(context, FloatingControlService::class.java))
+                    Toast.makeText(context, "悬浮控制已关闭", Toast.LENGTH_SHORT).show()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("关闭悬浮控制") }
+            OutlinedButton(
+                onClick = {
+                    val launch = context.packageManager.getLaunchIntentForPackage("com.tencent.mobileqq")
+                    if (launch == null) Toast.makeText(context, "未找到 QQ", Toast.LENGTH_SHORT).show()
+                    else context.startActivity(launch)
+                },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp)
+            ) { Text("打开 QQ") }
         }
         GLCard {
             Text("隐私与安全", color = Color.White, fontWeight = FontWeight.Bold)
