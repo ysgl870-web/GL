@@ -89,6 +89,7 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         consumeWorkflowIntent(intent)
+        consumeIncomingTextIntent(intent)
         setContent {
             MaterialTheme(
                 colorScheme = darkColorScheme(
@@ -118,6 +119,40 @@ class MainActivity : ComponentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         consumeWorkflowIntent(intent)
+        consumeIncomingTextIntent(intent)
+    }
+
+    private fun consumeIncomingTextIntent(intent: Intent?) {
+        if (intent == null) return
+        val incoming = when (intent.action) {
+            Intent.ACTION_SEND -> intent.getCharSequenceExtra(Intent.EXTRA_TEXT)?.toString()
+            Intent.ACTION_PROCESS_TEXT -> intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT)?.toString()
+            else -> null
+        }?.trim().orEmpty()
+        if (incoming.isBlank()) return
+
+        val looksLikeLibrary = incoming.startsWith("{") && incoming.contains("GL_WORD_LIBRARY")
+        if (looksLikeLibrary) {
+            val result = GLDataStore.importTemplates(this, incoming)
+            if (result != null) {
+                Toast.makeText(
+                    this,
+                    "词库已导入：新增 " + result.added + " 条，跳过 " + result.skipped + " 条",
+                    Toast.LENGTH_LONG
+                ).show()
+                return
+            }
+        }
+        val added = GLDataStore.enqueueCaptureCandidates(
+            this,
+            listOf(incoming),
+            "其他应用分享/选中文字"
+        )
+        Toast.makeText(
+            this,
+            if (added > 0) "文字已收到，请在 GL 文字库待审核区确认" else "这段文字已在待审核区",
+            Toast.LENGTH_LONG
+        ).show()
     }
 
     private fun consumeWorkflowIntent(intent: Intent?) {
@@ -181,7 +216,10 @@ private fun GLMainApp(
             .apply()
     }
 
+    LaunchedEffect(permissionRevision) { dataRevision++ }
+
     val templates = remember(dataRevision) { GLDataStore.getTemplates(context) }
+    val captureCandidates = remember(dataRevision) { GLDataStore.getCaptureCandidates(context) }
     val presets = remember(dataRevision) { GLDataStore.getPresets(context) }
     val workflows = remember(dataRevision) { GLAutomationStore.getWorkflows(context) }
     val schedules = remember(dataRevision) { GLAutomationStore.getSchedules(context) }
@@ -329,6 +367,7 @@ private fun GLMainApp(
                 )
                 GLTab.TEMPLATES -> TemplatesScreen(
                     templates = templates,
+                    captureCandidates = captureCandidates,
                     onUseTemplate = { message = it },
                     onChanged = ::refreshData
                 )
@@ -358,30 +397,32 @@ private fun GLMainApp(
 
 @Composable
 private fun GLTopBar(taskStatus: String) {
+    val hasError = taskStatus.contains("失败") || taskStatus.contains("无法") || taskStatus.contains("停止")
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 20.dp, vertical = 12.dp),
+            .padding(horizontal = 18.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
         Surface(
             color = Accent,
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(17.dp),
+            shadowElevation = 8.dp,
             modifier = Modifier.padding(end = 12.dp)
         ) {
             Box(
-                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                modifier = Modifier.padding(horizontal = 13.dp, vertical = 10.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Text("GL", color = Color.White, fontWeight = FontWeight.Black, fontSize = 20.sp)
+                Text("GL", color = Color.White, fontWeight = FontWeight.Black, fontSize = 21.sp)
             }
         }
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-            Text("GL AUTOMATION", color = AccentSoft, fontSize = 10.sp, fontWeight = FontWeight.Bold)
-            Text("自动化助手", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            Text("QUICK TEXT STUDIO", color = AccentSoft, fontSize = 9.sp, fontWeight = FontWeight.Bold, letterSpacing = 1.2.sp)
+            Text("GL 文字工作台", color = Color.White, fontSize = 18.sp, fontWeight = FontWeight.Bold)
             Text(
                 taskStatus,
-                color = Muted,
+                color = if (hasError) Danger else Muted,
                 fontSize = 10.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
@@ -389,8 +430,8 @@ private fun GLTopBar(taskStatus: String) {
         }
         Surface(color = Color(0xFF17304B), shape = RoundedCornerShape(20.dp)) {
             Text(
-                "2.0",
-                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                "2.1",
+                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
                 color = Mint,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Bold
@@ -714,6 +755,7 @@ private fun EmptyHint(message: String) {
 @Composable
 private fun TemplatesScreen(
     templates: List<GLTemplate>,
+    captureCandidates: List<GLCaptureCandidate>,
     onUseTemplate: (String) -> Unit,
     onChanged: () -> Unit
 ) {
@@ -722,6 +764,48 @@ private fun TemplatesScreen(
     var query by rememberSaveable { mutableStateOf("") }
     var showEditor by remember { mutableStateOf(false) }
     var editing by remember { mutableStateOf<GLTemplate?>(null) }
+
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            val saved = runCatching {
+                val output = context.contentResolver.openOutputStream(uri)
+                    ?: error("无法打开目标文件")
+                output.use {
+                    it.write(GLDataStore.exportTemplates(templates).toByteArray(Charsets.UTF_8))
+                }
+            }.isSuccess
+            Toast.makeText(
+                context,
+                if (saved) "词库 JSON 已导出" else "导出失败，请检查文件权限",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            val result = runCatching {
+                val payload = context.contentResolver.openInputStream(uri)
+                    ?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+                    ?: error("无法读取文件")
+                GLDataStore.importTemplates(context, payload) ?: error("文件格式不正确或文件过大")
+            }.getOrNull()
+            if (result == null) {
+                Toast.makeText(context, "导入失败：请选择 GL JSON 或 TXT 词库文件", Toast.LENGTH_LONG).show()
+            } else {
+                onChanged()
+                Toast.makeText(
+                    context,
+                    "导入完成：新增 " + result.added + " 条，跳过 " + result.skipped + " 条",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+        }
+    }
 
     val categories = listOf("全部", "收藏") +
         (GLDataStore.defaultCategories + templates.map { it.category })
@@ -738,14 +822,140 @@ private fun TemplatesScreen(
 
     PageColumn {
         SectionTitle(
-            "文字模板库",
-            "${templates.size}/${GLDataStore.MAX_TEMPLATES} 个 · 本机保存"
+            "文字词库",
+            templates.size.toString() + "/" + GLDataStore.MAX_TEMPLATES + " 条 · 离线保存"
         ) {
             Button(
                 onClick = { editing = null; showEditor = true },
                 shape = RoundedCornerShape(12.dp),
                 colors = ButtonDefaults.buttonColors(containerColor = Accent)
             ) { Text("＋ 新建") }
+        }
+        GLCard {
+            SectionTitle("词库工具", "导入、备份、分享，也可从剪贴板收集")
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "text/*")) },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("导入词库") }
+                OutlinedButton(
+                    onClick = { exportLauncher.launch("GL-词库.json") },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("导出备份") }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedButton(
+                    onClick = {
+                        val share = Intent(Intent.ACTION_SEND).apply {
+                            type = "application/json"
+                            putExtra(Intent.EXTRA_TEXT, GLDataStore.exportTemplates(templates))
+                        }
+                        context.startActivity(Intent.createChooser(share, "分享 GL 词库"))
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("分享词库") }
+                OutlinedButton(
+                    onClick = {
+                        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE)
+                            as? android.content.ClipboardManager
+                        val copied = clipboard?.primaryClip?.let { clip ->
+                            if (clip.itemCount > 0) clip.getItemAt(0).coerceToText(context).toString()
+                            else ""
+                        }.orEmpty()
+                        if (copied.isBlank()) {
+                            Toast.makeText(context, "剪贴板没有可采集文字", Toast.LENGTH_SHORT).show()
+                        } else {
+                            val added = GLDataStore.enqueueCaptureCandidates(
+                                context, listOf(copied), "剪贴板"
+                            )
+                            onChanged()
+                            Toast.makeText(
+                                context,
+                                if (added > 0) "已放入待审核区，请确认后保存" else "这段文字已在待审核区",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp)
+                ) { Text("采集剪贴板") }
+            }
+        }
+        if (captureCandidates.isNotEmpty()) {
+            GLCard {
+                SectionTitle(
+                    "待审核采集",
+                    captureCandidates.size.toString() + " 条 · 仅在你确认后加入词库"
+                ) {
+                    TextButton(onClick = {
+                        GLDataStore.clearCaptureCandidates(context)
+                        onChanged()
+                    }) { Text("清空", color = Danger) }
+                }
+                captureCandidates.take(16).forEach { candidate ->
+                    Card(
+                        colors = CardDefaults.cardColors(containerColor = PanelRaised),
+                        shape = RoundedCornerShape(14.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(7.dp)) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(candidate.source, color = AccentSoft, fontSize = 10.sp)
+                                Spacer(Modifier.weight(1f))
+                                Text(
+                                    SimpleDateFormat("MM-dd HH:mm", Locale.getDefault())
+                                        .format(Date(candidate.capturedAt)),
+                                    color = Muted,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Text(
+                                candidate.text,
+                                color = Color.White,
+                                fontSize = 12.sp,
+                                lineHeight = 18.sp,
+                                maxLines = 5,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                TextButton(onClick = {
+                                    val duplicate = templates.any {
+                                        it.content.trim() == candidate.text.trim()
+                                    }
+                                    val title = candidate.text.lineSequence().firstOrNull()
+                                        .orEmpty().take(GLDataStore.MAX_TEMPLATE_TITLE)
+                                        .ifBlank { "采集文字" }
+                                    val model = GLDataStore.createTemplate(title, "采集", candidate.text)
+                                    val saved = duplicate ||
+                                        (model != null && GLDataStore.saveTemplate(context, model))
+                                    if (saved) {
+                                        GLDataStore.removeCaptureCandidate(context, candidate.id)
+                                        onChanged()
+                                        Toast.makeText(
+                                            context,
+                                            if (duplicate) "词库已有相同内容，已移除重复采集" else "已保存到「采集」分类",
+                                            Toast.LENGTH_SHORT
+                                        ).show()
+                                    } else {
+                                        Toast.makeText(context, "保存失败：词库已满或内容无效", Toast.LENGTH_SHORT).show()
+                                    }
+                                }) { Text("保存入库") }
+                                Spacer(Modifier.weight(1f))
+                                TextButton(onClick = {
+                                    GLDataStore.removeCaptureCandidate(context, candidate.id)
+                                    onChanged()
+                                }) { Text("忽略", color = Muted) }
+                            }
+                        }
+                    }
+                }
+                if (captureCandidates.size > 16) {
+                    Text("仅显示前 16 条，请先处理后再查看其余内容。", color = Muted, fontSize = 10.sp)
+                }
+            }
         }
         GLCard {
             OutlinedTextField(
