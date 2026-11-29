@@ -164,6 +164,10 @@ class FloatingControlService : Service() {
                 disarmPlanConfirmation()
                 AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_STOP)
             }
+            addPanelButton(container, "采集当前页面文字") {
+                disarmPlanConfirmation()
+                AutomationAccessibilityService.dispatch(this, AutomationAccessibilityService.ACTION_CAPTURE_VISIBLE_TEXT)
+            }
             addQuickTemplates(container)
             addPanelButton(container, "打开 GL 设置") {
                 disarmPlanConfirmation()

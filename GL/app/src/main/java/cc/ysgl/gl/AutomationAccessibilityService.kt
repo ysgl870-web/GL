@@ -99,7 +99,56 @@ class AutomationAccessibilityService : AccessibilityService() {
             ACTION_START_FLOW -> beginFlow()
             ACTION_PAUSE_RESUME -> togglePause()
             ACTION_STOP -> stopTask("发送任务已停止")
+            ACTION_CAPTURE_VISIBLE_TEXT -> captureVisibleText()
         }
+    }
+
+
+    private fun captureVisibleText() {
+        val root = rootInActiveWindow
+        if (!isQqWindow(root)) {
+            showToast("请先切回 QQ，并打开需要采集的页面")
+            publishStatus("当前窗口不是 QQ，未执行采集", running = taskRunning)
+            return
+        }
+
+        val queue = ArrayDeque<AccessibilityNodeInfo>()
+        val captured = LinkedHashSet<String>()
+        queue.add(root!!)
+        var scanned = 0
+        while (queue.isNotEmpty() && scanned < MAX_CAPTURE_SCAN_NODES &&
+            captured.size < MAX_CAPTURE_ITEMS
+        ) {
+            val node = queue.removeFirst()
+            scanned++
+            if (node.isVisibleToUser && !node.isEditable && !node.isPassword) {
+                val text = node.text?.toString()?.trim().orEmpty()
+                if (
+                    text.length in 2..MAX_CAPTURE_TEXT &&
+                    text.count { it.isLetterOrDigit() } >= 2 &&
+                    text !in EXCLUDED_CAPTURE_LABELS
+                ) {
+                    captured.add(text)
+                }
+            }
+            for (index in 0 until node.childCount) {
+                val child = node.getChild(index) ?: continue
+                if (child.isVisibleToUser) queue.addLast(child)
+            }
+        }
+
+        val added = GLDataStore.enqueueCaptureCandidates(
+            this,
+            captured,
+            "QQ当前可见页面"
+        )
+        val status = if (added > 0) {
+            "已采集 " + added + " 条文字，返回 GL 审核后保存"
+        } else {
+            "没有发现新的可采集文字，或这些内容已在待审核区"
+        }
+        publishStatus(status, running = taskRunning)
+        showToast(status)
     }
 
     private fun beginTask(singleSend: Boolean) {
@@ -681,8 +730,13 @@ class AutomationAccessibilityService : AccessibilityService() {
         const val ACTION_START_FLOW = "cc.ysgl.gl.action.START_FLOW"
         const val ACTION_PAUSE_RESUME = "cc.ysgl.gl.action.PAUSE_RESUME"
         const val ACTION_STOP = "cc.ysgl.gl.action.STOP"
+        const val ACTION_CAPTURE_VISIBLE_TEXT = "cc.ysgl.gl.action.CAPTURE_VISIBLE_TEXT"
 
         private const val MAX_NODES_TO_SCAN = 2_500
+        private const val MAX_CAPTURE_SCAN_NODES = 900
+        private const val MAX_CAPTURE_ITEMS = 60
+        private const val MAX_CAPTURE_TEXT = 200
+        private val EXCLUDED_CAPTURE_LABELS = setOf("发送", "更多", "返回", "关闭", "语音", "表情", "加号", "＋", "消息", "输入消息")
 
         @Volatile
         private var instance: AutomationAccessibilityService? = null
