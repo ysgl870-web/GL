@@ -85,6 +85,7 @@ private val Danger = Color(0xFFFF9D91)
 class MainActivity : ComponentActivity() {
     private var permissionRevision by mutableIntStateOf(0)
     private var requestedWorkflowId by mutableStateOf("")
+    private var incomingTextRevision by mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,7 +105,8 @@ class MainActivity : ComponentActivity() {
             ) {
                 GLMainApp(
                     permissionRevision = permissionRevision,
-                    requestedWorkflowId = requestedWorkflowId
+                    requestedWorkflowId = requestedWorkflowId,
+                    incomingTextRevision = incomingTextRevision
                 )
             }
         }
@@ -135,6 +137,7 @@ class MainActivity : ComponentActivity() {
         if (looksLikeLibrary) {
             val result = GLDataStore.importTemplates(this, incoming)
             if (result != null) {
+                incomingTextRevision++
                 Toast.makeText(
                     this,
                     "词库已导入：新增 " + result.added + " 条，跳过 " + result.skipped + " 条",
@@ -148,6 +151,7 @@ class MainActivity : ComponentActivity() {
             listOf(incoming),
             "其他应用分享/选中文字"
         )
+        incomingTextRevision++
         Toast.makeText(
             this,
             if (added > 0) "文字已收到，请在 GL 文字库待审核区确认" else "这段文字已在待审核区",
@@ -182,7 +186,8 @@ private enum class GLTab(val title: String, val glyph: String) {
 @Composable
 private fun GLMainApp(
     permissionRevision: Int,
-    requestedWorkflowId: String
+    requestedWorkflowId: String,
+    incomingTextRevision: Int
 ) {
     val context = LocalContext.current
     val prefs = remember { GLPreferences.get(context) }
@@ -217,6 +222,12 @@ private fun GLMainApp(
     }
 
     LaunchedEffect(permissionRevision) { dataRevision++ }
+    LaunchedEffect(incomingTextRevision) {
+        if (incomingTextRevision > 0) {
+            selectedTabName = GLTab.TEMPLATES.name
+            dataRevision++
+        }
+    }
 
     val templates = remember(dataRevision) { GLDataStore.getTemplates(context) }
     val captureCandidates = remember(dataRevision) { GLDataStore.getCaptureCandidates(context) }
@@ -479,7 +490,8 @@ private fun GLCard(
         modifier = modifier.fillMaxWidth(),
         shape = RoundedCornerShape(20.dp),
         colors = CardDefaults.cardColors(containerColor = Panel),
-        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp)
+        elevation = CardDefaults.cardElevation(defaultElevation = 0.dp),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF203551))
     ) {
         Column(
             modifier = Modifier.padding(16.dp),
@@ -1036,7 +1048,8 @@ private fun TemplateCard(
     Card(
         colors = CardDefaults.cardColors(containerColor = PanelRaised),
         shape = RoundedCornerShape(15.dp),
-        modifier = Modifier.fillMaxWidth()
+        modifier = Modifier.fillMaxWidth(),
+        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0xFF29405F))
     ) {
         Column(Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
